@@ -16,7 +16,7 @@ GPGForce is a simple Go application that generates GPG key pairs with custom fin
 
 - Go
 - Environment variables:
-  - `GPG_KEY_PASSWORD`: Password for key encryption
+  - `GPG_KEY_PASSWORD`: **Required** — Password used to encrypt the private key with AES256
   - `NAME`: Name for the GPG key
   - `EMAIL`: Email address for the GPG key
   - `COMMENT`: Comment for key
@@ -51,9 +51,10 @@ This will generate a GPG key pair where the fingerprint starts with "AA" and sav
 ## Security Considerations
 
 - Uses 2048-bit RSA keys
-- Implements secure key storage with encryption
-- Employs SHA256 for hashing
-- Uses AES256 for cipher operations
+- Private keys are encrypted with `GPG_KEY_PASSWORD` using AES256 cipher + SHA256 hashing
+- S2K (String-to-Key) iteration count set to **65,011,712** (maximum) for passphrase derivation
+- Uses [`github.com/ProtonMail/go-crypto`](https://github.com/ProtonMail/go-crypto) — a maintained fork of `golang.org/x/crypto/openpgp`
+- Private key files are saved with **0600** permissions (owner read/write only)
 
 ## Uninstallation
 
