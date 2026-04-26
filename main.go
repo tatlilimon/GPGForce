@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto"
 	"encoding/hex"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
@@ -20,6 +22,45 @@ import (
 )
 
 var hexPattern = regexp.MustCompile(`^[0-9A-F]+$`)
+
+const (
+	cReset   = "\033[0m"
+	cBold    = "\033[1m"
+	cDim     = "\033[2m"
+	cRed     = "\033[91m"
+	cGreen   = "\033[92m"
+	cYellow  = "\033[93m"
+	cBlue    = "\033[94m"
+	cMagenta = "\033[95m"
+	cCyan    = "\033[96m"
+	cWhite   = "\033[97m"
+)
+
+var useColor = false
+
+func clr(color, text string) string {
+	if !useColor {
+		return text
+	}
+	return color + text + cReset
+}
+
+var spinnerChars = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+func humanizeInt(n uint64) string {
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var result []byte
+	for i, c := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			result = append(result, ',')
+		}
+		result = append(result, byte(c))
+	}
+	return string(result)
+}
 
 // KeyResult represents a generated GPG key and its fingerprint
 type KeyResult struct {
@@ -107,7 +148,7 @@ func searchForKey(desiredPrefix string, attempts *uint64, resultChan chan<- KeyR
 
 	// Validate environment variables
 	if name == "" || email == "" {
-		fmt.Printf("[ERROR] NAME and EMAIL environment variables must be set\n")
+		fmt.Printf("%s NAME and EMAIL environment variables must be set\n", clr(cBold+cRed, "[ERROR]"))
 		return
 	}
 
@@ -120,7 +161,7 @@ func searchForKey(desiredPrefix string, attempts *uint64, resultChan chan<- KeyR
 
 			entity, err := generateKey(name, email)
 			if err != nil {
-				fmt.Printf("[ERROR] Key generation failed: %v\n", err)
+				fmt.Printf("%s Key generation failed: %v\n", clr(cBold+cRed, "[ERROR]"), err)
 				return
 			}
 
@@ -138,10 +179,69 @@ func searchForKey(desiredPrefix string, attempts *uint64, resultChan chan<- KeyR
 	}
 }
 
+func formatDuration(d time.Duration) string {
+	if d < time.Second {
+		return "<1s"
+	}
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	minutes := int(d.Minutes()) % 60
+	seconds := int(d.Seconds()) % 60
+
+	switch {
+	case days > 0:
+		return fmt.Sprintf("%dd %dh %dm", days, hours, minutes)
+	case hours > 0:
+		return fmt.Sprintf("%dh %dm %ds", hours, minutes, seconds)
+	case minutes > 0:
+		return fmt.Sprintf("%dm %ds", minutes, seconds)
+	default:
+		return fmt.Sprintf("%ds", seconds)
+	}
+}
+
+func processCPUTime() float64 {
+	var ru syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return float64(ru.Utime.Sec)+float64(ru.Utime.Usec)/1e6 +
+		float64(ru.Stime.Sec)+float64(ru.Stime.Usec)/1e6
+}
+
+func cpuFreqGHz() float64 {
+	// Try scaling_max_freq first (most accurate for max capacity)
+	if f, err := os.Open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"); err == nil {
+		defer f.Close()
+		var freqKHz int
+		if _, err := fmt.Fscanf(f, "%d", &freqKHz); err == nil && freqKHz > 0 {
+			return float64(freqKHz) / 1e6
+		}
+	}
+	// Fallback: parse cpu MHz from /proc/cpuinfo
+	if f, err := os.Open("/proc/cpuinfo"); err == nil {
+		defer f.Close()
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "cpu MHz") {
+				parts := strings.SplitN(line, ":", 2)
+				if len(parts) == 2 {
+					var mhz float64
+					if _, err := fmt.Sscanf(strings.TrimSpace(parts[1]), "%f", &mhz); err == nil && mhz > 0 {
+						return mhz / 1000
+					}
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func main() {
-	// Validate arguments
+	stdoutInfo, _ := os.Stdout.Stat()
+	useColor = (stdoutInfo.Mode()&os.ModeCharDevice) != 0 && os.Getenv("NO_COLOR") == ""
+
 	if len(os.Args) != 2 {
-		fmt.Println("Usage: gpgforce <desired-prefix>")
+		fmt.Printf("%s gpgforce <desired-prefix>\n", clr(cBold+cWhite, "Usage:"))
 		os.Exit(1)
 	}
 
@@ -150,35 +250,33 @@ func main() {
 
 	// Prefix can't be longer than 40 character
 	if len(desiredPrefix) > 40 {
-		fmt.Println("[ERROR] The prefix length cannot be longer than 40 characters (full fingerprint length)")
+		fmt.Printf("%s The prefix length cannot be longer than 40 characters (full fingerprint length)\n", clr(cBold+cRed, "[ERROR]"))
 		os.Exit(1)
 	}
-	// Prefix must be hexadecimal format
 	if !hexPattern.MatchString(desiredPrefix) {
-		fmt.Println("[ERROR] The prefix must contain only hexadecimal characters (0-9 or A-F)")
+		fmt.Printf("%s The prefix must contain only hexadecimal characters (0-9 or A-F)\n", clr(cBold+cRed, "[ERROR]"))
 		os.Exit(1)
 	}
-	// Load .env file at startup
 	if err := godotenv.Load(); err != nil {
-		fmt.Printf("[ERROR] Error loading .env file: %v\n", err)
+		fmt.Printf("%s Error loading .env file: %v\n", clr(cBold+cRed, "[ERROR]"), err)
 	}
 
 	// Validate required environment variables are set
 	name := os.Getenv("NAME")
 	email := os.Getenv("EMAIL")
 	if name == "" || email == "" {
-		fmt.Println("[ERROR] Required environment variables NAME and EMAIL are not set. Please ensure these are set in your .env file")
+		fmt.Printf("%s Required environment variables NAME and EMAIL are not set. Please ensure these are set in your .env file\n", clr(cBold+cRed, "[ERROR]"))
 		os.Exit(1)
 	}
 
 	gpgKeyPassword := os.Getenv("GPG_KEY_PASSWORD")
 	if gpgKeyPassword == "" {
-		fmt.Println("[ERROR] GPG_KEY_PASSWORD environment variable is required for private key encryption")
+		fmt.Printf("%s GPG_KEY_PASSWORD environment variable is required for private key encryption\n", clr(cBold+cRed, "[ERROR]"))
 		os.Exit(1)
 	}
 
-	fmt.Printf("\n[START] Searching for GPG key with fingerprint starting with: %s\n", desiredPrefix)
-	fmt.Printf("  [INFO] Desired Prefix probability: 1/%.0f\n\n", math.Pow(16, float64(len(desiredPrefix))))
+	fmt.Printf("\n%s Searching for GPG key with fingerprint starting with: %s\n", clr(cBold+cCyan, "[START]"), clr(cBold+cWhite, desiredPrefix))
+	fmt.Printf("  %s Desired Prefix probability: 1/%.0f\n\n", clr(cBold+cYellow, "[INFO]"), math.Pow(16, float64(len(desiredPrefix))))
 
 	startTime := time.Now()
 	var attempts uint64
@@ -193,37 +291,95 @@ func main() {
 		go searchForKey(desiredPrefix, &attempts, resultChan, stopChan, &wg, &once)
 	}
 
-	fileInfo, _ := os.Stdout.Stat()
-	isTTY := (fileInfo.Mode() & os.ModeCharDevice) != 0
+	fileInfo, _ := os.Stderr.Stat()
+	isTerminal := (fileInfo.Mode() & os.ModeCharDevice) != 0
 
-	// Progress reporting goroutine
-	ticker := time.NewTicker(100 * time.Millisecond)
+	expectedAttempts := math.Pow(16, float64(len(desiredPrefix))) / 2.0
+	freqGHz := cpuFreqGHz()
+	totalGHz := float64(runtime.NumCPU()) * freqGHz
+
+	ticker := time.NewTicker(time.Second)
 	done := make(chan struct{})
 	go func() {
 		defer ticker.Stop()
+
+		var prevAttempts uint64
+		var rateMin, rateMax float64
+		var rateSum float64
+		var rateCount int
+		var ema float64
+		var prevCPUTime float64
+		var prevWallTime = time.Now()
+
 		for {
 			select {
 			case <-done:
+				if isTerminal {
+					fmt.Fprintf(os.Stderr, "\r%-150s", "")
+				}
 				return
 			case <-ticker.C:
+				now := time.Now()
 				currentAttempts := atomic.LoadUint64(&attempts)
-				elapsed := time.Since(startTime).Seconds()
-				rate := float64(currentAttempts) / elapsed
-				probability := math.Pow(16, float64(len(desiredPrefix)))
-				expectedAttempts := probability / 2.0
-				etaSeconds := expectedAttempts / rate
-				etaDuration := time.Duration(etaSeconds) * time.Second
-				etaStr := etaDuration.String()
-				if etaDuration >= 24*time.Hour {
-					days := int(etaDuration.Hours()) / 24
-					hours := int(etaDuration.Hours()) % 24
-					etaStr = fmt.Sprintf("%dd %dh", days, hours)
+				delta := currentAttempts - prevAttempts
+				prevAttempts = currentAttempts
+				wallDelta := now.Sub(prevWallTime).Seconds()
+				prevWallTime = now
+
+				curRate := float64(delta) / wallDelta
+				if curRate <= 0 {
+					continue
 				}
-				progressMsg := fmt.Sprintf("[CURRENT] Generated %d keys (%.2f keys/sec) | ETA: %s", currentAttempts, rate, etaStr)
-				if isTTY {
-					fmt.Printf("\r%-80s", progressMsg)
+
+				if rateCount == 0 {
+					rateMin = curRate
+					rateMax = curRate
+					ema = curRate
 				} else {
-					fmt.Printf("%s\n", progressMsg)
+					if curRate < rateMin {
+						rateMin = curRate
+					}
+					if curRate > rateMax {
+						rateMax = curRate
+					}
+				}
+				rateSum += curRate
+				rateCount++
+				ema = 0.7*ema + 0.3*curRate
+
+				etaStr := formatDuration(time.Duration(expectedAttempts/ema) * time.Second)
+
+				cpuTime := processCPUTime()
+				cpuDelta := cpuTime - prevCPUTime
+				prevCPUTime = cpuTime
+				usedCores := 0.0
+				if wallDelta > 0 {
+					usedCores = cpuDelta / wallDelta
+				}
+				usedGHz := usedCores * freqGHz
+
+				var memStats runtime.MemStats
+				runtime.ReadMemStats(&memStats)
+				ramMB := float64(memStats.Alloc) / 1024 / 1024
+				avgRate := rateSum / float64(rateCount)
+
+				sep := clr(cDim, " │ ")
+				progressMsg := fmt.Sprintf(" %s %s keys%s%s %s%s%s%s%s%s%s%s",
+					clr(cDim, spinnerChars[rateCount%len(spinnerChars)]),
+					clr(cBold+cCyan, humanizeInt(currentAttempts)),
+					sep,
+					clr(cBold+cGreen, fmt.Sprintf("%.0f/s", curRate)),
+					clr(cDim, fmt.Sprintf(" (%.0f-%.0f avg:%.0f)", rateMin, rateMax, avgRate)),
+					sep,
+					clr(cBold+cYellow, fmt.Sprintf("ETA ~%s", etaStr)),
+					sep,
+					clr(cBold+cBlue, fmt.Sprintf("RAM %.0fMB", ramMB)),
+					sep,
+					clr(cBold+cMagenta, fmt.Sprintf("CPU %.1f/%.1f GHz", usedGHz, totalGHz)),
+					clr(cDim, fmt.Sprintf(" [%.1f/%d cores]", usedCores, runtime.NumCPU())),
+				)
+				if isTerminal {
+					fmt.Fprintf(os.Stderr, "\r\033[K%s", progressMsg)
 				}
 			}
 		}
@@ -240,24 +396,24 @@ func main() {
 	close(done) // Stop progress reporting
 
 	if !ok {
-		fmt.Printf("\n[ERROR] No matching key found - all workers finished\n")
+		fmt.Printf("\n%s No matching key found - all workers finished\n", clr(cBold+cRed, "[ERROR]"))
 		os.Exit(1)
 	}
 
-	fmt.Printf("\n\n[OK] Found matching key!\n")
-	fmt.Printf("   [LOG] Total attempts: %d\n", atomic.LoadUint64(&attempts))
-	fmt.Printf("   [LOG] Key Fingerprint: %s\n", result.fingerprint)
+	fmt.Printf("\n\n%s Found matching key!\n", clr(cBold+cGreen, "[OK]"))
+	fmt.Printf("   %s Total attempts: %s\n", clr(cDim, "[LOG]"), clr(cBold+cWhite, humanizeInt(atomic.LoadUint64(&attempts))))
+	fmt.Printf("   %s Key Fingerprint: %s\n", clr(cDim, "[LOG]"), clr(cBold+cWhite, result.fingerprint))
 
 	err := saveKeys(result.entity, desiredPrefix, gpgKeyPassword)
 	if err != nil {
-		fmt.Printf("[ERROR] Error saving keys: %v\n", err)
+		fmt.Printf("%s Error saving keys: %v\n", clr(cBold+cRed, "[ERROR]"), err)
 		os.Exit(1)
 	}
 
-	fmt.Printf("[OK] Keys saved successfully:\n")
-	fmt.Printf("   [LOG] keys/%s_private.gpg \n", desiredPrefix)
-	fmt.Printf("   [LOG] keys/%s_public.gpg\n", desiredPrefix)
+	fmt.Printf("%s Keys saved successfully:\n", clr(cBold+cGreen, "[OK]"))
+	fmt.Printf("   %s keys/%s_private.gpg\n", clr(cDim, "[LOG]"), desiredPrefix)
+	fmt.Printf("   %s keys/%s_public.gpg\n", clr(cDim, "[LOG]"), desiredPrefix)
 
 	elapsedTime := time.Since(startTime)
-	fmt.Printf("\n[END] Total time: %v\n\n", elapsedTime)
+	fmt.Printf("\n%s Total time: %v\n\n", clr(cBold+cMagenta, "[END]"), elapsedTime)
 }
