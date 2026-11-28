@@ -70,6 +70,7 @@ Flags must come before the prefix:
 | `-algo` | `ed25519` | Primary key algorithm: `ed25519` or `rsa` (RSA-2048) |
 | `-max-age` | `365` | How many days back the key creation date may be set |
 | `-workers` | number of CPU threads | Number of parallel workers |
+| `-gpu-pipe` | off | Used by the GPU driver, see below |
 
 Example:
 ```bash
@@ -80,6 +81,10 @@ gpgforce -algo rsa -workers 4 C0FFEE
 This will generate a GPG key pair where the fingerprint starts with the prefix and save the keys in the `keys` directory:
 - `keys/AA_private.gpg`: Encrypted private key
 - `keys/AA_public.gpg`: Public key
+
+## GPU (optional)
+
+For 10 to 12 hex digits there is a GPU backend on [Modal](https://modal.com) in [`gpu/`](gpu/README.md). One NVIDIA L40S checks about 45 billion fingerprints per second, 300 times this laptop CPU; an 11-digit prefix costs about $0.21 on average and takes about a minute on 8 of them. The private keys never leave your machine: only public fingerprint inputs are sent to the GPUs.
 
 ## Security Considerations
 
@@ -100,4 +105,4 @@ sudo rm /usr/local/bin/gpgforce
 ```
 ## Todo
 - [x] Search by creation time instead of generating a new key per attempt
-- [ ] GPU (SHA-1 kernel) for longer prefixes
+- [x] GPU (SHA-1 kernel) for longer prefixes

@@ -202,6 +202,7 @@ func main() {
 	algo := flag.String("algo", algoEd25519, "primary key algorithm: ed25519, or rsa (RSA-2048)")
 	maxAge := flag.Int("max-age", 365, "how many `days` back the key creation date may be set")
 	workers := flag.Int("workers", runtime.NumCPU(), "number of parallel workers")
+	gpuPipe := flag.Bool("gpu-pipe", false, "serve public key templates to a GPU driver (gpu/modal_gpu.py) over stdin/stdout instead of searching")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "%s gpgforce [flags] <desired-prefix>\n\nFlags:\n", clr(cBold+cWhite, "Usage:"))
 		flag.PrintDefaults()
@@ -250,6 +251,22 @@ func main() {
 	gpgKeyPassword := os.Getenv("GPG_KEY_PASSWORD")
 	if gpgKeyPassword == "" {
 		fail("GPG_KEY_PASSWORD environment variable is required for private key encryption")
+	}
+
+	if *gpuPipe {
+		// stdout carries the protocol; everything for humans goes to stderr.
+		if *algo != algoEd25519 {
+			fail("-gpu-pipe supports only ed25519 keys")
+		}
+		if len(desiredPrefix) > 16 {
+			fail("-gpu-pipe supports prefixes of up to 16 hex digits")
+		}
+		pc := pipeConfig{prefix: desiredPrefix, newest: newest, oldest: oldest, id: id, passphrase: gpgKeyPassword}
+		if err := runGPUPipe(os.Stdin, os.Stdout, os.Stderr, pc); err != nil {
+			fmt.Fprintf(os.Stderr, "%s GPU pipe: %v\n", clr(cBold+cRed, "[ERROR]"), err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	expected := expectedAttempts(len(desiredPrefix))
