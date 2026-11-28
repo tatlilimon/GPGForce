@@ -84,6 +84,21 @@ def check_helpers() -> None:
     block = g.pad_block(t)
     assert len(block) == 64 and g.block_words(block)[1] == 0x01020304 and block[-2:] == b"\x01\xb0"
 
+    # Only the 32 byte public keys travel to Modal; the GPU side rebuilds the
+    # templates, and anything that is not an Ed25519 template at that time is refused.
+    pubs = [os.urandom(32) for _ in range(3)]
+    blob = b"".join(g.ed25519_template(p, 1_700_000_000) for p in pubs)
+    keys = g.ed25519_pubkeys(blob, 1_700_000_000)
+    assert keys == b"".join(pubs)
+    assert g.templates_from_pubkeys(keys, 1_700_000_000) == [blob[i:i + 54] for i in range(0, 162, 54)]
+    for bad_blob, created in [(blob, 1_700_000_001), (blob[:-1], 1_700_000_000),
+                              (b"\x98" + blob[1:], 1_700_000_000)]:
+        try:
+            g.ed25519_pubkeys(bad_blob, created)
+        except ValueError:
+            continue
+        raise AssertionError("bad template blob accepted")
+
     # The reference sweep agrees with a direct scan.
     tmpls = g.random_templates(2, 1_700_000_000)
     hits = g.sweep_reference(tmpls, 10, 1_700_000_000, 3000, "A")

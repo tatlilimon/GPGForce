@@ -23,6 +23,25 @@ def ed25519_template(pub: bytes, created: int) -> bytes:
             + b"\x01\x07\x40" + pub)
 
 
+def ed25519_pubkeys(blob: bytes, created: int) -> bytes:
+    """The 32 byte public keys of concatenated templates, which must all be
+    Ed25519 templates with this creation time. Only these keys are uploaded,
+    since the rest of every template is the same."""
+    if len(blob) % TEMPLATE_LEN:
+        raise ValueError("template blob length is not a multiple of 54")
+    keys = []
+    for i in range(0, len(blob), TEMPLATE_LEN):
+        t = blob[i:i + TEMPLATE_LEN]
+        if ed25519_template(t[22:], created) != t:
+            raise ValueError(f"template {i // TEMPLATE_LEN} is not an Ed25519 template created at {created}")
+        keys.append(t[22:])
+    return b"".join(keys)
+
+
+def templates_from_pubkeys(keys: bytes, created: int) -> list:
+    return [ed25519_template(keys[i:i + 32], created) for i in range(0, len(keys), 32)]
+
+
 def pad_block(msg: bytes) -> bytes:
     """SHA-1 padding for a message that fits in one block (at most 55 bytes)."""
     if len(msg) > 55:

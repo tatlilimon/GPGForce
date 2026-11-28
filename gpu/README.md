@@ -49,11 +49,15 @@ modal run gpu/modal_gpu.py::bench_main --gpus T4,L40S,H100 --seconds 60
 
 # Real search: NAME, EMAIL and GPG_KEY_PASSWORD as for the CPU search.
 # Keys are saved to keys/ in the current directory.
-modal run gpu/modal_gpu.py::search_main --gpgforce ./gpgforce --prefix DEADBEEFCAF \
+modal run -q gpu/modal_gpu.py::search_main --gpgforce ./gpgforce --prefix DEADBEEFCAF \
     --gpu L40S --n 8 --max-minutes 10
 ```
 
-`--max-minutes` stops the search and its GPUs; it is the cost limit. `modal run` stops the app when the command ends.
+`--max-minutes` stops the search and its GPUs; it is the cost limit. `modal run` stops the app when the command ends, and `-q` hides Modal's own progress output.
+
+### Upload bandwidth
+
+Your machine uploads 32 bytes (one public key) per 31.5 million candidates with the default 365 day window. One L40S at 45 GH/s needs about 46 KB/s, so 8 of them need about 3 Mbit/s of upload, which is close to what a home connection offers. The driver therefore uploads from a separate thread and keeps a second batch queued for every GPU, and the progress line shows how much of the time it spends uploading. If that stays near 100%, the upload is the limit: use fewer GPUs or a longer `--max-age` (more creation times per key).
 
 ## Measured (2026-11-28)
 
@@ -74,7 +78,7 @@ For comparison, the CPU search does 0.15 GH/s on an 8-core Ryzen 7 5800H, so one
 
 Tried and dropped: 32, 64 or 128 creation times per thread differ by at most 4% (128 is the default, best or within 0.2% of best on every GPU); unrolling the per-thread loop by 2 gave nothing; forcing more resident blocks with `__launch_bounds__` made the compiler spill registers and was 3 to 17% slower.
 
-End to end: with v1, 8x L40S found `DEADBEEFCAF` (11 hex digits) in 36 seconds of wall time, about 248 GH/s in total; with v2, 1x L40S found `C0FFEEC0DE`. Both keys imported and signed with GnuPG 2.4. All GPU tests together, including the kernel comparison, cost about $2.80.
+End to end: 8x L40S found `DEADBEEFCAF` (11 hex digits) in 36 seconds with v1, and in 42 seconds with v2 for the demonstration in the main README, over a 3.6 Mbit/s uplink that was busy 80% of the time; 1x L40S found `C0FFEEC0DE`. The keys imported and signed with GnuPG 2.4. All GPU tests together, including the kernel comparison and the demonstration takes, cost about $5.
 
 ## Expected cost and time
 

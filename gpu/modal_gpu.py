@@ -12,6 +12,7 @@ See README.md in this directory.
 
 import json
 import pathlib
+import threading
 import time
 
 import modal
@@ -25,6 +26,10 @@ image = (
     # devel: CuPy needs the CUDA headers even for raw kernels.
     modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.12")
     .pip_install("cupy-cuda12x", "numpy")
+    # Quiet containers: no NVIDIA license banner from the image entrypoint, and no
+    # warning from every GPU that gets cancelled once another one found the key.
+    .entrypoint([])
+    .env({"MODAL_LOGLEVEL": "ERROR"})
     .add_local_file(HERE / "sha1_core.h", "/root/gpu/sha1_core.h")
     .add_local_file(HERE / "sha1_sweep.cu", "/root/gpu/sha1_sweep.cu")
     .add_local_python_source("gpgsweep")
@@ -181,11 +186,10 @@ def bench(seconds: float = 60.0, variants: list | None = None, rows: int = 128) 
 
 
 @app.function(image=image, gpu="L40S", timeout=600)
-def search_batch(blob: bytes, base: int, newest: int, count: int, prefix: str) -> dict:
-    """Sweep the templates in blob (n*54 bytes, keys base..base+n-1); stops at the
-    first launch with a hit."""
-    tl = g.TEMPLATE_LEN
-    tmpls = [blob[i:i + tl] for i in range(0, len(blob), tl)]
+def search_batch(keys: bytes, base: int, newest: int, count: int, prefix: str) -> dict:
+    """Sweep Ed25519 public keys (n*32 bytes, key indexes base..base+n-1); stops
+    at the first launch with a hit."""
+    tmpls = g.templates_from_pubkeys(keys, newest)
     s = Sweeper(newest=newest, count=count, prefix=prefix)
     rows = 128
     start = time.perf_counter()
@@ -240,83 +244,124 @@ def search_main(gpgforce: str, prefix: str, gpu: str = "L40S", n: int = 8, max_a
 
     per_call = max(1, int(RATES.get(gpu, 10.0) * 1e9 * batch_seconds / count))
     next_index = 0
+    pipe_lock = threading.Lock()  # the gpgforce pipe is shared with the uploader thread
 
-    def fetch():
+    def fetch(k: int):
         nonlocal next_index
-        start = next_index
-        next_index += per_call
-        proc.stdin.write(f"templates {start} {per_call}\n".encode())
-        proc.stdin.flush()
-        return start, _read_exact(proc.stdout, per_call * g.TEMPLATE_LEN)
+        with pipe_lock:
+            start = next_index
+            next_index += k
+            proc.stdin.write(f"templates {start} {k}\n".encode())
+            proc.stdin.flush()
+            return start, _read_exact(proc.stdout, k * g.TEMPLATE_LEN)
 
-    fn = search_batch.with_options(gpu=gpu)
+    # The upload from a home connection is the slow part (about 3.5 Mbit/s here;
+    # 8 L40S need about 2.9). So only the 32 byte public keys are sent, and an
+    # uploader thread keeps up to two batches per GPU queued or running while
+    # this thread only collects results. The first round is a quarter size so
+    # that every GPU starts within seconds.
+    fn = search_batch.with_options(gpu=gpu, max_containers=n)
     inflight = {}
+    inflight_lock = threading.Lock()
+    slots = threading.Semaphore(2 * n)
+    stop = threading.Event()
+    upload_seconds = [0.0]
+    upload_errors = []
 
-    def launch():
-        start, blob = fetch()
-        inflight[fn.spawn(blob, start, newest, count, prefix)] = (start, blob)
+    def uploader():
+        k, launched = max(1, per_call // 4), 0
+        try:
+            while True:
+                slots.acquire()
+                if stop.is_set():
+                    return
+                start, blob = fetch(k)
+                keys = g.ed25519_pubkeys(blob, newest)
+                t = time.time()
+                call = fn.spawn(keys, start, newest, count, prefix)
+                upload_seconds[0] += time.time() - t
+                with inflight_lock:
+                    inflight[call] = (start, keys)
+                launched += 1
+                if launched == n:
+                    k = per_call
+        except Exception as e:  # reported by the main loop
+            upload_errors.append(e)
 
     expected = 16 ** len(prefix)
     print(f"{n}x {gpu}, {per_call} keys per batch, window {count} s, "
           f"expected {expected:.3g} candidates", flush=True)
-    for _ in range(n):
-        launch()
-
     t0 = time.time()
+    up = threading.Thread(target=uploader, daemon=True)
+    up.start()
+
+    def report(now):
+        el = max(now - t0, 1e-9)
+        return (f"swept {swept:.3g} ({swept / expected:.2f}x expected), "
+                f"{swept / el / 1e9:.0f} GH/s in total, uploading {min(1, upload_seconds[0] / el):.0%} of the time")
+
     last_report = t0
     swept = failures = 0
-    gpu_seconds = 0.0
     result = None
     try:
-        while inflight and result is None:
+        while result is None:
+            if upload_errors:
+                raise upload_errors[0]
             if time.time() - t0 > max_minutes * 60:
                 print("time limit reached, stopping", flush=True)
                 break
-            for call in list(inflight):
+            with inflight_lock:
+                calls = list(inflight)
+            for call in calls:
                 try:
                     r = call.get(timeout=0)
                 except TimeoutError:  # builtin: not finished yet
                     continue
                 except Exception as e:
-                    inflight.pop(call)
+                    with inflight_lock:
+                        inflight.pop(call)
+                    slots.release()
                     failures += 1
                     print(f"batch failed ({failures}): {e!r}", flush=True)
                     if failures > 3:
                         raise
-                    launch()
                     continue
-                start, blob = inflight.pop(call)
+                with inflight_lock:
+                    start, keys = inflight.pop(call)
+                slots.release()
                 swept += r["templates_done"] * count
-                gpu_seconds += r["seconds"]
                 for idx, ts in r["hits"]:
-                    tmpl = blob[(idx - start) * g.TEMPLATE_LEN:(idx - start + 1) * g.TEMPLATE_LEN]
+                    tmpl = g.ed25519_template(keys[(idx - start) * 32:(idx - start + 1) * 32], newest)
                     if g.fingerprint(tmpl, ts).startswith(prefix):  # re-check on the CPU
                         result = (idx, ts, r["gpu"])
                         break
                 if result:
                     break
-                launch()
             now = time.time()
-            if now - last_report >= 15:
+            if result is None and now - last_report >= 15:
                 last_report = now
-                print(f"  {now - t0:5.0f}s  swept {swept:.3g} ({swept / expected:.2f}x expected), "
-                      f"{swept / max(gpu_seconds, 1e-9) / 1e9:.1f} GH/s per GPU", flush=True)
-            time.sleep(0.5)
+                print(f"  {now - t0:5.0f}s  {report(now)}", flush=True)
+            time.sleep(1)
     finally:
-        for call in inflight:
-            call.cancel()
+        stop.set()
+        slots.release()  # wake the uploader if it waits for a slot
+        up.join(timeout=60)  # an upload in progress finishes first
+        with inflight_lock:
+            for call in inflight:
+                call.cancel()
 
     if result is None:
         proc.stdin.close()
         proc.wait()
         raise SystemExit(f"no hit after {time.time() - t0:.0f}s, swept {swept:.3g}")
     idx, ts, gpu_name = result
-    proc.stdin.write(f"hit {idx} {ts}\n".encode())
-    proc.stdin.flush()
+    with pipe_lock:
+        proc.stdin.write(f"hit {idx} {ts}\n".encode())
+        proc.stdin.flush()
     reply = proc.stdout.readline().decode().strip()
     proc.wait()
     print(f"hit on {gpu_name}: key {idx}, ts {ts}; gpgforce: {reply}")
-    print(f"wall {time.time() - t0:.0f}s, swept {swept:.3g} candidates", flush=True)
+    print(f"wall {time.time() - t0:.0f}s, {report(time.time())}", flush=True)
 
 
 @app.local_entrypoint()
