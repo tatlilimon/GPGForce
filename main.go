@@ -312,7 +312,9 @@ func main() {
 			select {
 			case <-done:
 				if isTerminal {
-					fmt.Fprintf(os.Stderr, "\r%-150s\r", "")
+					// Clear the progress line in place; padding with spaces would wrap
+					// onto an extra line in terminals narrower than the padding.
+					fmt.Fprint(os.Stderr, "\r\033[K")
 				}
 				return
 			case <-ticker.C:
@@ -417,5 +419,5 @@ func main() {
 	fmt.Printf("   %s keys/%s_public.gpg\n", clr(cDim, "[LOG]"), desiredPrefix)
 
 	elapsedTime := time.Since(startTime)
-	fmt.Printf("\n%s Total time: %v\n\n", clr(cBold+cMagenta, "[END]"), elapsedTime)
+	fmt.Printf("\n%s Total time: %v\n\n", clr(cBold+cMagenta, "[END]"), elapsedTime.Round(time.Millisecond))
 }
