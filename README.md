@@ -2,6 +2,9 @@
 
 GPGForce is a simple Go application that generates GPG key pairs with custom fingerprint prefixes. It searches in parallel on all CPU cores and checks about 150 million fingerprints per second on an 8-core laptop CPU.
 
+## Demonstration
+![gpgforce finding an 8-digit prefix on a laptop CPU, then an 11-digit prefix on 8 GPUs on Modal](./resources/gpgforce.gif)
+
 ## Features
 
 - Generate GPG key pairs with custom fingerprint prefixes
